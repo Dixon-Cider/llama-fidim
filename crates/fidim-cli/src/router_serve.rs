@@ -2414,26 +2414,51 @@ impl Router {
     }
 
     /// A request naming a remote: that remote or an error (no local fallback).
+    /// A busy remote (all slots in use, or it refuses as busy) is waited for,
+    /// up to `queue_wait`; a down or switched-off one is an error at once.
     async fn proxy_direct(&self, i: usize, uri: &Uri, headers: &HeaderMap, p: &Map<String, Value>, body: &Bytes) -> Response<OutBody> {
         let r = &self.remotes[i];
-        let idx = {
-            let _sticky = self.sticky.lock().unwrap_or_else(|e| e.into_inner());
-            if !r.has_room(true) {
-                let why = if !r.usable(true) { "unavailable" } else { "busy (all its slots are in use)" };
-                return json_response(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    &json!({"error": {"message": format!("remote {} is {why}", r.spec.name), "type": "unavailable"}}),
-                );
-            }
-            Self::lock_stats(&r.stats).take()
-        };
-        r.tag(idx, "", "direct");
-        log_line("INFO", &format!("remote {} (requested by name)", r.spec.name));
-        match self.try_remote(r, idx, uri, headers, p, body).await {
-            Ok(resp) => resp,
-            Err(reason) => {
-                r.fail(&reason);
-                json_response(StatusCode::BAD_GATEWAY, &json!({"error": {"message": format!("remote {}: {reason}", r.spec.name), "type": "bad_gateway"}}))
+        let t_req = now();
+        let mut waiting = false;
+        loop {
+            let idx = {
+                let _sticky = self.sticky.lock().unwrap_or_else(|e| e.into_inner());
+                if !r.has_room(true) {
+                    let busy = r.usable(true);
+                    if busy && now() - t_req < self.opts.queue_wait {
+                        None
+                    } else {
+                        let why = if busy { "busy (all its slots are in use)" } else { "unavailable" };
+                        return json_response(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            &json!({"error": {"message": format!("remote {} is {why}", r.spec.name), "type": "unavailable"}}),
+                        );
+                    }
+                } else {
+                    Some(Self::lock_stats(&r.stats).take())
+                }
+            };
+            let Some(idx) = idx else {
+                if !waiting {
+                    waiting = true;
+                    log_line("INFO", &format!("remote {} (requested by name) is busy; waiting for a slot", r.spec.name));
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                continue;
+            };
+            r.tag(idx, "", "direct");
+            log_line("INFO", &format!("remote {} (requested by name)", r.spec.name));
+            match self.try_remote(r, idx, uri, headers, p, body).await {
+                Ok(resp) => return resp,
+                Err(reason) if busy_refusal(&reason) && now() - t_req < self.opts.queue_wait => {
+                    r.back_off(&reason);
+                    log_line("INFO", &format!("remote {} is busy ({reason}); waiting for it", r.spec.name));
+                    tokio::time::sleep(Duration::from_secs_f64(REMOTE_BUSY_BACKOFF)).await;
+                }
+                Err(reason) => {
+                    r.fail(&reason);
+                    return json_response(StatusCode::BAD_GATEWAY, &json!({"error": {"message": format!("remote {}: {reason}", r.spec.name), "type": "bad_gateway"}}));
+                }
             }
         }
     }
@@ -3657,6 +3682,24 @@ vllm:other 1.0
             String::from_utf8_lossy(&client.request(req).await.unwrap().into_body().collect().await.unwrap().to_bytes()).into_owned()
         };
         assert!(direct.contains("remote "), "{direct}");
+        // three at once on two slots: the third waits for one instead of a 503
+        let direct_req = || {
+            let client = client.clone();
+            let base = base.clone();
+            async move {
+                let body = json!({"model": "spark", "stream": true, "messages": [{"role": "user", "content": "hi"}]});
+                let req = Request::post(format!("{base}/v1/chat/completions")).body(Full::new(Bytes::from(body.to_string()))).unwrap();
+                let r = client.request(req).await.unwrap();
+                (r.status(), String::from_utf8_lossy(&r.into_body().collect().await.unwrap().to_bytes()).into_owned())
+            }
+        };
+        let t0 = Instant::now();
+        let all: Vec<_> = (0..3).map(|_| tokio::spawn(direct_req())).collect();
+        for h in all {
+            let (st, b) = h.await.unwrap();
+            assert!(st == StatusCode::OK && b.contains("remote "), "{st} {b}");
+        }
+        assert!(t0.elapsed() >= Duration::from_millis(2000), "the third ran after a slot freed");
         let _ = std::fs::remove_file(&keyfile);
     }
 }
