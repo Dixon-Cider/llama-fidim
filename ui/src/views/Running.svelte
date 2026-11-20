@@ -245,13 +245,21 @@
     if (x.is_processing && x.placement) return `${slotTitleLocal(x, est)} · for ${servingOf(x)}`;
     return slotTitleLocal(x, est);
   }
+  // Prompt tokens the server reused from its prefix cache ("~" while the
+  // router is still guessing from the conversation's previous turn).
+  function cachedNote(x) {
+    const c = x.n_prompt_tokens_cache ?? 0;
+    return c > 0 ? ` · ${x.n_prompt_tokens_cache_exact === false ? "~" : ""}${c.toLocaleString()} cached` : "";
+  }
   function slotTitleLocal(x, est) {
-    if (!x.is_processing) return `slot ${x.id}: idle · ${est}${Math.round(100 * x.ctx_fraction)}% of ${x.n_ctx.toLocaleString()} ctx used`;
+    const cached = cachedNote(x);
+    if (!x.is_processing) return `slot ${x.id}: idle${cached} · ${est}${Math.round(100 * x.ctx_fraction)}% of ${x.n_ctx.toLocaleString()} ctx used`;
+    const fresh = x.n_prompt_tokens - (x.n_prompt_tokens_cache ?? 0);
     const p = x.phase === "prefill"
-      ? `prefill ${est}${x.n_prompt_tokens_processed.toLocaleString()} / ${est}${x.n_prompt_tokens.toLocaleString()} prompt tokens`
+      ? `prefill ${est}${x.n_prompt_tokens_processed.toLocaleString()} / ${est}${fresh.toLocaleString()} ${cached ? "new " : ""}prompt tokens${cached}`
       : isDiffusion(x)
         ? `denoise: ${x.n_decoded.toLocaleString()} of ${(x.n_decoded + Math.max(0, x.n_remain)).toLocaleString()} canvas tokens`
-        : `decode ${x.n_decoded.toLocaleString()} generated, ${Math.max(0, x.n_remain).toLocaleString()} remaining`;
+        : `decode ${x.n_decoded.toLocaleString()} generated, ${Math.max(0, x.n_remain).toLocaleString()} remaining${cached}`;
     return `slot ${x.id}: ${p} · ${est}${Math.round(100 * x.ctx_fraction)}% of ${x.n_ctx.toLocaleString()} ctx used${est ? " (prompt size estimated)" : ""}`;
   }
   function slotProgress(x) {
@@ -525,6 +533,7 @@
               {#if x.loop_hint}<span class="chip block live" title="The same fragment came back {x.loop_hint.repeats} times: “{trimFrag(x.loop_hint.fragment)}”">looping ×{x.loop_hint.repeats}</span>{/if}
               {#if x.generated != null && isSg(r)}<span class="faint small" title="The router keeps only the tail of each text; these are the chars shown">last {[...x.generated].length.toLocaleString()} chars out · {[...(x.prompt ?? "")].length.toLocaleString()} in</span>
               {:else if x.generated != null}<span class="faint small" title="Characters generated, then in the prompt{x.prompt_chars > 4000 || x.generated_chars > 4000 ? "; the panes show the last 4,000 of each" : ""}">{x.generated_chars.toLocaleString()} out · {x.prompt_chars.toLocaleString()} in</span>{/if}
+              {#if (x.n_prompt_tokens_cache ?? 0) > 0}<span class="chip plain" title="Prompt tokens reused from the server's prefix cache (~ = guessed from the previous turn)">{x.n_prompt_tokens_cache_exact === false ? "~" : ""}{x.n_prompt_tokens_cache.toLocaleString()} cached</span>{/if}
               {#if draftChars(x) > 0}<span class="chip plain" title="Each denoise step rewrites the block's draft (dimmed) until it settles and is committed">draft {draftChars(x).toLocaleString()}</span>{/if}
               <button class="btn small" style="margin-left: auto;" onclick={() => toggleSlot(k, x.id)}>Close</button>
             </div>

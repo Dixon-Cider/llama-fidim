@@ -32,6 +32,10 @@ pub struct SlotView {
     /// router counts chars until the backend reports usage). None: exact.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub n_prompt_tokens_exact: Option<bool>,
+    /// Some(false) while `n_prompt_tokens_cache` is the router's guess (the
+    /// conversation's previous prompt) rather than the server's count.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub n_prompt_tokens_cache_exact: Option<bool>,
     pub n_decoded: u64,
     pub n_remain: i64,
     /// Prompt tokens processed / total, 0..1 (1.0 once prefill is done).
@@ -145,7 +149,11 @@ pub fn parse_slots(json: &str) -> Result<Vec<SlotView>> {
             } else {
                 "decode"
             };
-            let prefill_fraction = if n_prompt == 0 { 0.0 } else { (processed as f64 / n_prompt as f64).min(1.0) };
+            // llama-server (and the FIDIM router) count processed tokens
+            // without the cached prefix, so progress runs over the uncached part.
+            let cache = g("n_prompt_tokens_cache").min(n_prompt);
+            let prefill_fraction =
+                if n_prompt > cache { (processed as f64 / (n_prompt - cache) as f64).min(1.0) } else { 0.0 };
             let text = |k: &str| s.get(k).and_then(|x| x.as_str()).map(str::to_string);
             let prompt_full = text("prompt");
             let generated_full = text("generated");
@@ -164,7 +172,8 @@ pub fn parse_slots(json: &str) -> Result<Vec<SlotView>> {
                 phase: phase.into(),
                 n_prompt_tokens: n_prompt,
                 n_prompt_tokens_processed: processed,
-                n_prompt_tokens_cache: g("n_prompt_tokens_cache"),
+                n_prompt_tokens_cache: cache,
+                n_prompt_tokens_cache_exact: s.get("n_prompt_tokens_cache_exact").and_then(|x| x.as_bool()),
                 n_prompt_tokens_exact: s.get("n_prompt_tokens_exact").and_then(|x| x.as_bool()),
                 n_decoded,
                 n_remain,
@@ -288,6 +297,17 @@ mod tests {
     const SLOTS: &str = r#"[{"id":5,"n_ctx":32768,"speculative":false,"is_processing":true,"id_task":1847,"n_prompt_tokens":2468,"n_prompt_tokens_processed":1956,"n_prompt_tokens_cache":0,"next_token":[{"has_next_token":false,"has_new_line":false,"n_remain":40,"n_decoded":0}],"prompt":""},
     {"id":6,"n_ctx":32768,"speculative":false,"is_processing":true,"n_prompt_tokens":2494,"n_prompt_tokens_processed":2472,"next_token":[{"has_next_token":true,"n_remain":18,"n_decoded":22}]},
     {"id":7,"n_ctx":32768,"speculative":false,"is_processing":false}]"#;
+
+    #[test]
+    fn prefill_progress_skips_cached_tokens() {
+        let s = parse_slots(r#"[{"id":0,"n_ctx":524288,"is_processing":true,"id_task":3,"n_prompt_tokens":92000,"n_prompt_tokens_processed":800,"n_prompt_tokens_cache":91000,"n_prompt_tokens_cache_exact":false,"next_token":[{"n_decoded":0,"n_remain":-1}]}]"#).unwrap();
+        assert_eq!(s[0].phase, "prefill");
+        assert!((s[0].prefill_fraction - 0.8).abs() < 1e-9, "{}", s[0].prefill_fraction); // 800 of 1,000 new
+        assert_eq!((s[0].n_prompt_tokens_cache, s[0].n_prompt_tokens_cache_exact), (91000, Some(false)));
+        // Fully cached prompt: nothing to prefill.
+        let s = parse_slots(r#"[{"id":0,"n_ctx":524288,"is_processing":true,"id_task":3,"n_prompt_tokens":92000,"n_prompt_tokens_processed":0,"n_prompt_tokens_cache":92000,"next_token":[{"n_decoded":0}]}]"#).unwrap();
+        assert_eq!(s[0].prefill_fraction, 0.0);
+    }
 
     #[test]
     fn slots_phases_and_progress() {

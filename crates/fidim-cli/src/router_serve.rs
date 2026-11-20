@@ -321,6 +321,17 @@ pub struct Slot {
     /// the remote), and why it went there: overflow, failover or direct.
     pub route: String,
     pub placement: &'static str,
+    /// The conversation this row last served (`sticky_key`), so its next
+    /// turn lands on the same row.
+    pub conv: Option<u64>,
+    /// Prompt tokens served from the backend's prefix cache: the backend's
+    /// own count once usage reports it, else the previous turn's prompt on
+    /// this row (its prefix is what the cache most likely holds).
+    pub n_cached: u64,
+    pub n_cached_exact: bool,
+    /// The backend reports cached tokens (SGLang `--enable-cache-report`),
+    /// so a usage without them means none were cached.
+    pub cache_report: bool,
 }
 
 impl Slot {
@@ -344,6 +355,10 @@ impl Slot {
             gen_chars: 0,
             route: String::new(),
             placement: "",
+            conv: None,
+            n_cached: 0,
+            n_cached_exact: false,
+            cache_report: false,
         }
     }
 
@@ -360,6 +375,9 @@ impl Slot {
     /// `speculative`: the member runs a draft (SGLang `speculative_algorithm`).
     pub fn view(&self, n_ctx: u64, speculative: bool) -> Value {
         let decoded = self.decoded_now();
+        // As llama-server counts them: processed = prompt tokens computed for
+        // this request, the cached prefix apart.
+        let cache = self.n_cached.min(self.n_prompt);
         let mut v = json!({
             "id": self.id,
             "id_task": self.id_task,
@@ -367,8 +385,9 @@ impl Slot {
             "is_processing": self.busy,
             "speculative": speculative,
             "n_prompt_tokens": self.n_prompt,
-            "n_prompt_tokens_processed": if self.busy && decoded == 0 { self.processed } else { self.n_prompt },
-            "n_prompt_tokens_cache": 0,
+            "n_prompt_tokens_processed": if self.busy && decoded == 0 { self.processed.saturating_sub(cache) } else { self.n_prompt - cache },
+            "n_prompt_tokens_cache": cache,
+            "n_prompt_tokens_cache_exact": self.n_cached_exact,
             // false while n_prompt_tokens is still the estimate (usage not in yet)
             "n_prompt_tokens_exact": self.n_prompt_exact || self.n_prompt == 0,
             "next_token": [{
@@ -405,6 +424,18 @@ impl Slot {
                 self.n_prompt_exact = true;
             }
         }
+        match usage.get("prompt_tokens_details").and_then(|d| d.get("cached_tokens")).and_then(py_int) {
+            Some(n) => {
+                self.n_cached = n.max(0) as u64;
+                self.n_cached_exact = true;
+            }
+            // SGLang leaves the details out when nothing was cached.
+            None if self.cache_report && truthy(usage.get("prompt_tokens")) => {
+                self.n_cached = 0;
+                self.n_cached_exact = true;
+            }
+            None => {}
+        }
         if let Some(v) = usage.get("completion_tokens").filter(|v| !v.is_null()) {
             if let Some(n) = py_int(v) {
                 self.n_decoded = n.max(0) as u64;
@@ -432,6 +463,8 @@ pub struct ModelStats {
     pub requests_total: u64,
     /// The member runs speculative decoding (from `/get_server_info`).
     pub speculative: bool,
+    /// The member reports cached prompt tokens (`enable_cache_report`).
+    pub cache_report: bool,
     /// Real prompt tokens per chars/4-estimated token, learned from the
     /// usage of finished requests (None until one reported it).
     pub prompt_scale: Option<f64>,
@@ -454,6 +487,7 @@ impl ModelStats {
             prompt_seconds: 0.0,
             requests_total: 0,
             speculative: false,
+            cache_report: false,
             prompt_scale: None,
             task_counter: 0,
             info_at: None,
@@ -479,6 +513,7 @@ impl ModelStats {
                     .unwrap_or(0)
                     .max(0) as u64;
                 self.speculative = truthy(d.get("speculative_algorithm"));
+                self.cache_report = truthy(d.get("enable_cache_report"));
                 self.kv_capacity = pick("max_total_num_tokens").unwrap_or(0).max(0) as u64;
                 // The scheduler's own cap wins over the flag: on a hybrid model
                 // SGLang lowers it to state slots / 5 (qwenMoE: flag 8, runs 4).
@@ -503,9 +538,23 @@ impl ModelStats {
         self.info_at = Some(now());
     }
 
-    /// Occupy a free slot (or grow) for a new request; returns its index.
+    /// Occupy a free slot (or grow) for a request of no known conversation.
+    #[cfg(test)]
     pub fn take(&mut self) -> usize {
-        let idx = match self.slots.iter().position(|s| !s.busy) {
+        self.take_for(None)
+    }
+
+    /// Occupy a free slot (or grow) for a new request of conversation `conv`;
+    /// returns its index. Rows are a display of in-flight requests (SGLang
+    /// has no slots), drawn the way llama-server assigns slots: a
+    /// conversation's next turn goes back to its row, anything else to a
+    /// never-used row, else the one idle longest.
+    pub fn take_for(&mut self, conv: Option<u64>) -> usize {
+        let free = |s: &&Slot| !s.busy;
+        let same = conv.and_then(|c| self.slots.iter().filter(free).find(|s| s.conv == Some(c)).map(|s| s.id));
+        let unused = || self.slots.iter().filter(free).find(|s| s.id_task < 0).map(|s| s.id);
+        let oldest = || self.slots.iter().filter(free).min_by(|a, b| a.t_end.total_cmp(&b.t_end)).map(|s| s.id);
+        let idx = match same.or_else(unused).or_else(oldest).and_then(|id| self.slots.iter().position(|s| s.id == id)) {
             Some(i) => i,
             None => {
                 self.slots.push(Slot::new(self.slots.len()));
@@ -516,10 +565,14 @@ impl ModelStats {
         self.requests_total += 1;
         let id_task = self.task_counter;
         let s = &mut self.slots[idx];
+        let cached_guess = if same.is_some() { s.n_prompt } else { 0 };
         *s = Slot::new(s.id);
         s.busy = true;
         s.id_task = id_task;
         s.t0 = now();
+        s.conv = conv;
+        s.n_cached = cached_guess;
+        s.cache_report = self.cache_report;
         idx
     }
 
@@ -566,6 +619,10 @@ impl ModelStats {
         if pre.len() == 1 {
             let s = &mut self.slots[pre[0]];
             s.processed = s.processed.max(s.n_prompt.saturating_sub(pending));
+            // What is done already bounds what came from the cache.
+            if !s.n_cached_exact && s.processed > 0 {
+                s.n_cached = s.n_cached.min(s.processed);
+            }
         } else {
             for i in pre {
                 let s = &mut self.slots[i];
@@ -2048,8 +2105,8 @@ impl Router {
         };
         sticky.put(key, target, need);
         Some(match target {
-            Target::Local => Pick::Local(Self::lock_stats(st).take()),
-            Target::Remote(i) => Pick::Remote(i, Self::lock_stats(&self.remotes[i].stats).take(), why),
+            Target::Local => Pick::Local(Self::lock_stats(st).take_for(key)),
+            Target::Remote(i) => Pick::Remote(i, Self::lock_stats(&self.remotes[i].stats).take_for(key), why),
         })
     }
 
@@ -2338,10 +2395,10 @@ impl Router {
         let t_req = now();
         loop {
             let pool = self.remotes_for(&resolved, parts.uri.path(), &parts.headers);
+            let key = sticky_key(&parts.headers, &p);
             let idx = if pool.is_empty() {
-                Self::lock_stats(&st).take()
+                Self::lock_stats(&st).take_for(key)
             } else {
-                let key = sticky_key(&parts.headers, &p);
                 let need = {
                     let (_, est) = prompt_text(&p);
                     let max_tokens = p
@@ -2380,7 +2437,7 @@ impl Router {
                                 r.fail(&reason);
                                 log_line("INFO", &format!("pool {resolved}: retrying locally"));
                                 self.sticky.lock().unwrap_or_else(|e| e.into_inner()).put(key, Target::Local, need);
-                                Self::lock_stats(&st).take()
+                                Self::lock_stats(&st).take_for(key)
                             }
                         }
                     }
@@ -2435,7 +2492,7 @@ impl Router {
                         );
                     }
                 } else {
-                    Some(Self::lock_stats(&r.stats).take())
+                    Some(Self::lock_stats(&r.stats).take_for(sticky_key(headers, p)))
                 }
             };
             let Some(idx) = idx else {
@@ -2725,6 +2782,59 @@ pub fn run(opts: Opts) -> anyhow::Result<()> {
 mod tests {
     use super::*;
 
+    /// Back-to-back turns of one conversation stay on its row, other
+    /// conversations get their own, and the row reports cached tokens.
+    #[test]
+    fn rows_follow_conversations_and_report_cached_tokens() {
+        let mut st = ModelStats::new("dd", "http://127.0.0.1:1");
+        st.apply_info(Some(&json!({"max_running_requests": 3, "context_length": 524288, "enable_cache_report": true})));
+        let (a, b, c) = (Some(1), Some(2), Some(3));
+        let i = st.take_for(a);
+        st.slots[i].n_prompt = 50_000;
+        st.release(i);
+        let j = st.take_for(b);
+        assert_ne!(j, i, "a second conversation gets an unused row, not A's");
+        st.release(j);
+        // A's next turn: back on its row, its last prompt is the cache guess.
+        let i2 = st.take_for(a);
+        assert_eq!(i2, i);
+        st.slots[i2].n_prompt = 50_600;
+        let v = st.slots[i2].view(st.n_ctx, false);
+        assert_eq!((v["n_prompt_tokens_cache"].as_u64(), v["n_prompt_tokens_cache_exact"].as_bool()), (Some(50_000), Some(false)));
+        // Pending tokens from the backend tighten a guess that was too high
+        // (the conversation changed): 50,600 - 1,600 pending = 49,000 done.
+        st.apply_prefill(1_600);
+        let v = st.slots[i2].view(st.n_ctx, false);
+        assert_eq!((v["n_prompt_tokens_cache"].as_u64(), v["n_prompt_tokens_processed"].as_u64()), (Some(49_000), Some(0)));
+        st.apply_prefill(600);
+        assert_eq!(st.slots[i2].view(st.n_ctx, false)["n_prompt_tokens_processed"].as_u64(), Some(1_000));
+        // Usage replaces the guess with the backend's count.
+        let usage = json!({"prompt_tokens": 50_600, "completion_tokens": 9, "prompt_tokens_details": {"cached_tokens": 50_432}});
+        st.slots[i2].apply_usage(usage.as_object().unwrap());
+        let v = st.slots[i2].view(st.n_ctx, false);
+        assert_eq!((v["n_prompt_tokens_cache"].as_u64(), v["n_prompt_tokens_cache_exact"].as_bool()), (Some(50_432), Some(true)));
+        st.slots[i2].add_text("hi");
+        // Decoding: processed is the whole uncached part.
+        assert_eq!(st.slots[i2].view(st.n_ctx, false)["n_prompt_tokens_processed"].as_u64(), Some(168));
+        st.release(i2);
+        // With cache reporting on, usage without details means nothing was cached.
+        let k = st.take_for(c);
+        assert!(k != i && k != j, "C takes the third, never-used row");
+        st.slots[k].apply_usage(json!({"prompt_tokens": 900, "completion_tokens": 1}).as_object().unwrap());
+        assert!(st.slots[k].n_cached_exact && st.slots[k].n_cached == 0);
+        st.release(k);
+        // All rows used: a new conversation takes the one idle longest (B's).
+        st.slots[j].t_end = st.slots[i].t_end.min(st.slots[k].t_end) - 1.0;
+        let d = st.take_for(Some(4));
+        assert_eq!(d, j);
+        assert_eq!(st.slots[d].n_cached, 0, "a different conversation has no cache guess");
+        // A member without cache reporting: no details is not "none cached".
+        let mut plain = Slot::new(0);
+        plain.n_cached = 700;
+        plain.apply_usage(json!({"prompt_tokens": 900}).as_object().unwrap());
+        assert!(!plain.n_cached_exact && plain.n_cached == 700);
+    }
+
     #[test]
     fn slot_guard_releases_on_drop_unless_disarmed() {
         let st = Arc::new(Mutex::new(ModelStats::new("m", "http://127.0.0.1:1")));
@@ -2804,7 +2914,7 @@ mod tests {
         let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
         assert_eq!(
             keys,
-            ["id", "id_task", "n_ctx", "is_processing", "speculative", "n_prompt_tokens", "n_prompt_tokens_processed", "n_prompt_tokens_cache", "n_prompt_tokens_exact", "next_token", "prompt", "generated"]
+            ["id", "id_task", "n_ctx", "is_processing", "speculative", "n_prompt_tokens", "n_prompt_tokens_processed", "n_prompt_tokens_cache", "n_prompt_tokens_cache_exact", "n_prompt_tokens_exact", "next_token", "prompt", "generated"]
         );
         assert_eq!(v["n_ctx"], 4096);
         assert_eq!(v["is_processing"], true);
