@@ -156,8 +156,14 @@ struct DrmClient {
 /// `drm-client-id` (a process holds several fds on the same client and they
 /// all report the same numbers, so they must not be summed twice).
 fn drm_clients(pid: u32) -> Vec<DrmClient> {
+    drm_clients_by_id(pid).into_values().collect()
+}
+
+/// `drm_clients`, keyed `<drm-client-id>@<bus>`: forked children inherit
+/// their parent's render fds, so one client can show up under several pids.
+fn drm_clients_by_id(pid: u32) -> HashMap<String, DrmClient> {
     let mut by_client: HashMap<String, DrmClient> = HashMap::new();
-    let Ok(rd) = fs::read_dir(format!("/proc/{pid}/fdinfo")) else { return vec![] };
+    let Ok(rd) = fs::read_dir(format!("/proc/{pid}/fdinfo")) else { return by_client };
     for e in rd.flatten() {
         let Ok(text) = fs::read_to_string(e.path()) else { continue };
         if !text.contains("drm-driver:") {
@@ -183,7 +189,22 @@ fn drm_clients(pid: u32) -> Vec<DrmClient> {
             by_client.entry(format!("{}@{}", id, c.bus)).or_insert(c);
         }
     }
-    by_client.into_values().collect()
+    by_client
+}
+
+/// VRAM bytes the processes `pids` hold together, per card (PCI bus).
+pub fn vram_held_by(pids: &[u32]) -> BTreeMap<u32, u64> {
+    let mut clients: HashMap<String, DrmClient> = HashMap::new();
+    for &pid in pids {
+        for (id, c) in drm_clients_by_id(pid) {
+            clients.entry(id).or_insert(c);
+        }
+    }
+    let mut held = BTreeMap::new();
+    for c in clients.into_values().filter(|c| c.bus != u32::MAX) {
+        *held.entry(c.bus).or_insert(0) += c.vram_bytes;
+    }
+    held
 }
 
 fn kib(v: &str) -> u64 {

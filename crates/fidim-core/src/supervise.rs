@@ -361,8 +361,9 @@ pub fn wait_ready_in(
     let start = Instant::now();
     loop {
         if !process_alive(state.pid) {
+            let last = last_error_line(&state.log_path).map(|l| format!(": {l}")).unwrap_or_default();
             return Err(Error::Platform(format!(
-                "server process {} exited during load — see log {}",
+                "server process {} exited during load{last} — see log {}",
                 state.pid,
                 state.log_path.display()
             )));
@@ -387,6 +388,23 @@ pub fn wait_ready_in(
         }
         std::thread::sleep(Duration::from_millis(500));
     }
+}
+
+/// The last line of a log tail that names an error, for the message when a
+/// server dies during load (readiness itself never reads the log).
+fn last_error_line(log: &Path) -> Option<String> {
+    let mut f = std::fs::File::open(log).ok()?;
+    let len = f.metadata().ok()?.len();
+    use std::io::Seek;
+    f.seek(std::io::SeekFrom::Start(len.saturating_sub(64 * 1024))).ok()?;
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    let line = text.lines().rev().map(str::trim).find(|l| {
+        let first = l.split_whitespace().next().unwrap_or("");
+        first.ends_with("Error:") || first.ends_with("Exception:") || l.starts_with("error:") || l.contains(": error: ")
+    })?;
+    Some(line.chars().take(300).collect())
 }
 
 /// Health has three states, not two (§05 V-3).
@@ -442,6 +460,13 @@ pub fn process_alive(pid: u32) -> bool {
 /// name (`model_router.py`) is the image that means something.
 #[cfg(not(windows))]
 pub fn process_image(pid: u32) -> Option<String> {
+    // An exited child nobody has reaped keeps its /proc entry as a zombie.
+    // `fidim launch` is the parent of the server it spawns and never waits on
+    // it, so a server that dies during load would otherwise read as alive
+    // until the readiness deadline.
+    if matches!(proc_state(pid), None | Some('Z' | 'X')) {
+        return None;
+    }
     let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
     let comm = comm.trim();
     if comm.is_empty() {
@@ -464,6 +489,14 @@ pub fn process_image(pid: u32) -> Option<String> {
         }
     }
     Some(comm.to_string())
+}
+
+/// The state letter from `/proc/<pid>/stat` (R running, S sleeping, Z zombie...).
+#[cfg(not(windows))]
+fn proc_state(pid: u32) -> Option<char> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // comm is in parentheses and may itself contain spaces or ')'.
+    stat.rsplit_once(')')?.1.trim_start().chars().next()
 }
 
 #[cfg(windows)]
@@ -594,12 +627,20 @@ pub fn stop(state: &RunState, runs_dir: &Path) -> Result<()> {
         }
     }
     if run_alive(state) {
+        let mut tree = vec![state.pid];
+        tree.extend(crate::platform::process_descendants(state.pid));
+        let held = crate::platform::vram_held_by(&tree);
+        let used_before = cards_vram_used(held.keys());
         kill_tree(state.pid);
-        for _ in 0..50 {
-            if !process_alive(state.pid) {
+        // The driver frees a killed process's VRAM a few seconds after it
+        // exits; a launch in that window fails its own VRAM pre-flight.
+        let start = Instant::now();
+        while start.elapsed() < STOP_RELEASE_TIMEOUT {
+            let exited = tree.iter().all(|&p| !process_alive(p));
+            if exited && vram_released(&held, &used_before, &cards_vram_used(held.keys())) {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(200));
         }
     }
     if state.engine.is_diffusion() {
@@ -607,6 +648,33 @@ pub fn stop(state: &RunState, runs_dir: &Path) -> Result<()> {
     }
     forget(state, runs_dir);
     Ok(())
+}
+
+/// How long `stop` waits for a killed server's processes to exit and its
+/// VRAM to come back; past it, stop returns anyway.
+#[cfg(not(windows))]
+const STOP_RELEASE_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[cfg(not(windows))]
+fn cards_vram_used<'a>(buses: impl Iterator<Item = &'a u32>) -> std::collections::BTreeMap<u32, u64> {
+    buses.filter_map(|&b| crate::platform::card_vram_bytes(b).map(|(_, used)| (b, used))).collect()
+}
+
+#[cfg(not(windows))]
+/// Whether every card has given back at least 90% of what the run held
+/// (other processes may allocate meanwhile). Cards where the run held under
+/// 256 MiB, or whose usage cannot be read, do not hold up a stop.
+fn vram_released(
+    held: &std::collections::BTreeMap<u32, u64>,
+    used_before: &std::collections::BTreeMap<u32, u64>,
+    used_now: &std::collections::BTreeMap<u32, u64>,
+) -> bool {
+    held.iter().filter(|(_, &h)| h >= 256 << 20).all(|(bus, &h)| {
+        match (used_before.get(bus), used_now.get(bus)) {
+            (Some(&before), Some(&now)) => before.saturating_sub(now) >= h / 10 * 9,
+            _ => true,
+        }
+    })
 }
 
 #[cfg(windows)]
@@ -952,6 +1020,95 @@ mod tests {
         assert_eq!(r.health, Health::Healthy);
         t.join().unwrap();
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A child that exited but is not reaped yet is a zombie: dead, even
+    /// though /proc still lists it.
+    #[cfg(not(windows))]
+    #[test]
+    fn unreaped_child_is_not_alive() {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        let t = Instant::now();
+        while proc_state(pid) != Some('Z') && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(proc_state(pid), Some('Z'));
+        assert!(!process_alive(pid));
+        assert!(process_image(pid).is_none());
+        child.wait().unwrap();
+    }
+
+    /// A server that dies during load fails the wait at once, naming the
+    /// error from its log, instead of waiting out the deadline.
+    #[cfg(not(windows))]
+    #[test]
+    fn wait_ready_fails_fast_when_the_server_dies() {
+        let dir = std::env::temp_dir().join(format!("fidim-runs-die-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("dd-30000.log");
+        std::fs::write(&log, "loading\nTraceback (most recent call last):\nAttributeError: no max_position_embeddings\n[x] Received sigquit from a child process.\n").unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let child = std::process::Command::new("sh").args(["-c", "exit 3"]).spawn().unwrap();
+        let state = RunState {
+            profile_id: "dd".into(),
+            pid: child.id(),
+            port,
+            host: "127.0.0.1".into(),
+            alias: "dd".into(),
+            started_unix: 1_700_000_000,
+            log_path: log,
+            command_line: "sh -c exit 3".into(),
+            visibility_env: String::new(),
+            device_keys: vec![],
+            free_mib_before: vec![],
+            cold_start: false,
+            estimated_bytes: 0,
+            ready: false,
+            keepalive_pid: None,
+            engine: Engine::SgLang,
+        };
+        let t = Instant::now();
+        let err = wait_ready_in(&state, Duration::from_secs(60), None).unwrap_err().to_string();
+        assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+        assert!(err.contains("exited during load: AttributeError: no max_position_embeddings"), "{err}");
+        drop(child);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn last_error_line_finds_the_cause() {
+        let dir = std::env::temp_dir().join(format!("fidim-lasterr-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("x.log");
+        // An argparse refusal (bad extra arg in a profile).
+        std::fs::write(&log, "usage: launch_server.py [-h]\nlaunch_server.py: error: unrecognized arguments: --bogus\n").unwrap();
+        assert_eq!(last_error_line(&log).unwrap(), "launch_server.py: error: unrecognized arguments: --bogus");
+        // The last exception wins over an earlier one; plain lines are skipped.
+        std::fs::write(&log, "ValueError: first\nRuntimeError: HIP out of memory\n[t] kill_process_tree called\n").unwrap();
+        assert_eq!(last_error_line(&log).unwrap(), "RuntimeError: HIP out of memory");
+        std::fs::write(&log, "loading weights\nready\n").unwrap();
+        assert_eq!(last_error_line(&log), None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn vram_release_needs_90_percent_of_what_was_held() {
+        use std::collections::BTreeMap;
+        const G: u64 = 1 << 30;
+        let held = BTreeMap::from([(3, 30 * G), (8, 30 * G), (19, 100 << 20)]);
+        let before = BTreeMap::from([(3, 31 * G), (8, 31 * G), (19, G)]);
+        // Card 8 has given back only 2 GiB so far.
+        let partly = BTreeMap::from([(3, G), (8, 29 * G), (19, G)]);
+        assert!(!vram_released(&held, &before, &partly));
+        // Both big cards are back; the 100 MiB on card 19 does not count.
+        let freed = BTreeMap::from([(3, G), (8, 4 * G), (19, G)]);
+        assert!(vram_released(&held, &before, &freed));
+        // A card whose usage cannot be read does not hold up the stop.
+        assert!(vram_released(&held, &before, &BTreeMap::from([(3, G)])));
+        // A run that held nothing measurable stops at once.
+        assert!(vram_released(&BTreeMap::new(), &before, &partly));
     }
 }
 

@@ -15,7 +15,7 @@ pub use windows_impl::WindowsPlatform as HostPlatform;
 #[cfg(not(windows))]
 mod linux_impl;
 #[cfg(not(windows))]
-pub use linux_impl::{card_busy_percent, card_vram_bytes, kfd_evicted_ms, process_descendants, LinuxPlatform};
+pub use linux_impl::{card_busy_percent, card_vram_bytes, kfd_evicted_ms, process_descendants, vram_held_by, LinuxPlatform};
 #[cfg(not(windows))]
 pub use linux_impl::LinuxPlatform as HostPlatform;
 
