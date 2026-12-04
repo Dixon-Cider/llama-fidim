@@ -210,6 +210,10 @@ pub struct SgLangCfg {
     /// Extra model names the router maps to this member (`ddg` -> `dd`).
     #[serde(default)]
     pub aliases: Vec<String>,
+    /// A venv for this profile alone, instead of config.json's `sglang.venv`
+    /// (a model that needs a newer SGLang tree than the other profiles).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub venv: Option<PathBuf>,
     #[serde(default)]
     pub extra_args: Vec<String>,
 }
@@ -264,6 +268,10 @@ pub const DISPLAY_HEADROOM_BYTES: u64 = 3 * 1024 * 1024 * 1024 / 2;
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct ModelShape {
     pub weights_bytes: u64,
+    /// Bytes of `weights_bytes` that `--ple-offload-embedding` keeps in host
+    /// RAM instead of VRAM (Qwen4's n-gram embedding table); 0 = none.
+    #[serde(default)]
+    pub host_offloadable_bytes: u64,
     pub attention_layers: u64,
     pub kv_heads: u64,
     pub head_dim: u64,
@@ -300,11 +308,12 @@ impl ModelShape {
             _ => None,
         };
         let hybrid = matches!(h.full_attention_interval, Some(i) if i > 1);
-        Some(Self { weights_bytes, attention_layers, kv_heads, head_dim, label: h.architecture.clone().unwrap_or_default(), state_bytes_per_slot, hybrid, nextn_layers: h.nextn_predict_layers })
+        Some(Self { weights_bytes, host_offloadable_bytes: 0, attention_layers, kv_heads, head_dim, label: h.architecture.clone().unwrap_or_default(), state_bytes_per_slot, hybrid, nextn_layers: h.nextn_predict_layers })
     }
     pub fn from_hf(i: &crate::discovery::HfModelInfo) -> Option<Self> {
         Some(Self {
             weights_bytes: i.weights_bytes,
+            host_offloadable_bytes: 0,
             attention_layers: i.attention_layers.or(i.num_layers)?,
             kv_heads: i.num_kv_heads?,
             head_dim: i.head_dim?,
@@ -317,7 +326,9 @@ impl ModelShape {
     /// Read the model a profile points at (a .gguf file or a checkpoint dir).
     pub fn of_model(path: &Path) -> Option<Self> {
         if path.is_dir() {
-            return crate::discovery::hf_model_dir(path).and_then(|m| m.hf.as_ref().and_then(Self::from_hf));
+            let mut shape = crate::discovery::hf_model_dir(path).and_then(|m| m.hf.as_ref().and_then(Self::from_hf))?;
+            shape.host_offloadable_bytes = ngram_table_bytes(path).min(shape.weights_bytes);
+            return Some(shape);
         }
         let h = crate::gguf::read_header(path).ok()?;
         let mut bytes = h.file_size;
@@ -388,7 +399,8 @@ const MAMBA_AUTO_SHARE: f64 = 0.9 / 1.9;
 pub fn pool_budget(s: &SgLangCfg, shape: &ModelShape, device: &Device, ctx: u64, others_bytes: u64, tp: u64) -> PoolBudget {
     let tp = tp.max(1);
     let pool = estimated_bytes(s, device);
-    let weights = shape.weights_bytes / WEIGHTS_VRAM_DEN * WEIGHTS_VRAM_NUM / tp;
+    let on_host = if s.extra_args.iter().any(|a| a == "--ple-offload-embedding") { shape.host_offloadable_bytes } else { 0 };
+    let weights = shape.weights_bytes.saturating_sub(on_host) / WEIGHTS_VRAM_DEN * WEIGHTS_VRAM_NUM / tp;
     let spec = s.spec.as_ref();
     let dflash_kv = spec.and_then(|sp| dflash_draft_kv(sp, s, tp));
     let draft = match spec {
@@ -478,6 +490,7 @@ pub fn dflash_draft_kv(sp: &SgSpec, s: &SgLangCfg, tp: u64) -> Option<DflashDraf
     let head_dim = n("head_dim").or_else(|| Some(n("hidden_size")? / heads.max(1)))?;
     let draft = ModelShape {
         weights_bytes: 0,
+        host_offloadable_bytes: 0,
         attention_layers: layers,
         kv_heads,
         head_dim,
@@ -515,6 +528,39 @@ pub fn state_slots_per_request(s: &SgLangCfg) -> u64 {
 }
 
 /// Bytes of a file, or of every file under a checkpoint folder.
+/// Bytes of the n-gram embedding table (`*.ngram_embedding.*` tensors) in a
+/// safetensors checkpoint dir, read from the shard headers.
+fn ngram_table_bytes(dir: &Path) -> u64 {
+    use std::io::Read;
+    let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
+    let mut total = 0u64;
+    for e in rd.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "safetensors")) {
+        let Ok(mut f) = std::fs::File::open(e.path()) else { continue };
+        let mut n = [0u8; 8];
+        if f.read_exact(&mut n).is_err() {
+            continue;
+        }
+        let n = u64::from_le_bytes(n);
+        if n > (256 << 20) {
+            continue;
+        }
+        let mut buf = vec![0u8; n as usize];
+        if f.read_exact(&mut buf).is_err() {
+            continue;
+        }
+        let Ok(serde_json::Value::Object(h)) = serde_json::from_slice::<serde_json::Value>(&buf) else { continue };
+        for (k, v) in &h {
+            if !k.contains(".ngram_embedding.") {
+                continue;
+            }
+            if let Some([a, b]) = v.get("data_offsets").and_then(|o| o.as_array()).map(|o| [o.first().and_then(|x| x.as_u64()), o.get(1).and_then(|x| x.as_u64())]) {
+                total += b.unwrap_or(0).saturating_sub(a.unwrap_or(0));
+            }
+        }
+    }
+    total
+}
+
 fn path_bytes(p: &Path) -> u64 {
     if p.is_dir() {
         std::fs::read_dir(p)
@@ -708,8 +754,15 @@ fn join_paths(parts: &[PathBuf]) -> String {
 
 /// The server command for `p` on `devices` (one tensor-parallel rank per card).
 pub fn compose(cfg: &Config, p: &Profile, devices: &[&Device], runs_dir: &Path) -> Result<LaunchPlan> {
-    let host = host_of(cfg)?;
     let s = cfg_of(p);
+    let profile_host;
+    let host = match &s.venv {
+        Some(v) => {
+            profile_host = SgLangHost { venv: v.clone(), ..host_of(cfg)?.clone() };
+            &profile_host
+        }
+        None => host_of(cfg)?,
+    };
     if devices.is_empty() {
         return Err(Error::Config("no card to launch on".into()));
     }
@@ -1456,14 +1509,14 @@ mod tests {
         let s: SgLangCfg = serde_json::from_value(serde_json::json!({
             "mem_fraction": 0.85, "mamba_slots": 10, "max_running_requests": 2,
             "kv_cache_dtype": "fp4_mx_block16", "spec": { "algorithm": "NEXTN" } })).unwrap();
-        let shape = ModelShape { weights_bytes: (17.2 * (1u64 << 30) as f64) as u64, attention_layers: 16, kv_heads: 4, head_dim: 256, label: "qwen35".into(), state_bytes_per_slot: Some(151 << 20), hybrid: true, nextn_layers: Some(1) };
+        let shape = ModelShape { weights_bytes: (17.2 * (1u64 << 30) as f64) as u64, host_offloadable_bytes: 0, attention_layers: 16, kv_heads: 4, head_dim: 256, label: "qwen35".into(), state_bytes_per_slot: Some(151 << 20), hybrid: true, nextn_layers: Some(1) };
         let b = pool_budget(&s, &shape, &dev(32624), 262144, 0, 1);
         assert!((190_000..225_000).contains(&b.tokens_in_budget), "{}", b.tokens_in_budget);
         assert!(b.tokens_in_budget < b.ctx);
         // qwenMoE: 35B-A3B (19.8 GiB), fp8 KV, 40 slots, 8 requests, 0.90: 428,128.
         let s: SgLangCfg = serde_json::from_value(serde_json::json!({
             "mem_fraction": 0.90, "mamba_slots": 40, "max_running_requests": 8, "kv_cache_dtype": "fp8_e4m3" })).unwrap();
-        let shape = ModelShape { weights_bytes: (19.8 * (1u64 << 30) as f64) as u64, attention_layers: 10, kv_heads: 2, head_dim: 256, label: "qwen35moe".into(), state_bytes_per_slot: Some(30 * 4096 * 128 * 4), hybrid: true, nextn_layers: Some(0) };
+        let shape = ModelShape { weights_bytes: (19.8 * (1u64 << 30) as f64) as u64, host_offloadable_bytes: 0, attention_layers: 10, kv_heads: 2, head_dim: 256, label: "qwen35moe".into(), state_bytes_per_slot: Some(30 * 4096 * 128 * 4), hybrid: true, nextn_layers: Some(0) };
         let b = pool_budget(&s, &shape, &dev(32624), 262144, 0, 1);
         assert!((405_000..450_000).contains(&b.tokens_in_budget), "{}", b.tokens_in_budget);
         assert!(b.tokens_in_budget > b.ctx);
@@ -1481,7 +1534,7 @@ mod tests {
         let s: SgLangCfg = serde_json::from_value(serde_json::json!({
             "mem_fraction": 0.85, "mamba_slots": 15, "max_running_requests": 3,
             "kv_cache_dtype": "fp4_mx_block16", "spec": { "algorithm": "NEXTN", "draft_tokens": 4 } })).unwrap();
-        let shape = ModelShape { weights_bytes: (17.2 * (1u64 << 30) as f64) as u64, attention_layers: 16, kv_heads: 4, head_dim: 256, label: "qwen35".into(), state_bytes_per_slot: Some(151 << 20), hybrid: true, nextn_layers: Some(1) };
+        let shape = ModelShape { weights_bytes: (17.2 * (1u64 << 30) as f64) as u64, host_offloadable_bytes: 0, attention_layers: 16, kv_heads: 4, head_dim: 256, label: "qwen35".into(), state_bytes_per_slot: Some(151 << 20), hybrid: true, nextn_layers: Some(1) };
         let one = pool_budget(&s, &shape, &dev(32624), 262144, 0, 1);
         let two = pool_budget(&s, &shape, &dev(32624), 262144, 0, 2);
         assert!(two.weights_bytes * 2 <= one.weights_bytes + 1 && two.kv_bytes_per_token * 2 <= one.kv_bytes_per_token + 1);
@@ -1563,7 +1616,7 @@ mod tests {
                 "mamba_ssm_dtype": ssm, "spec": { "algorithm": "DFLASH", "draft_tokens": 8, "draft_model": dir,
                 "draft_window": w, "draft_kv_cache_dtype": "fp8_e4m3" } })).unwrap()
         };
-        let shape = ModelShape { weights_bytes: (17.2 * (1u64 << 30) as f64) as u64, attention_layers: 16, kv_heads: 4, head_dim: 256, label: "qwen35".into(), state_bytes_per_slot: Some(151 << 20), hybrid: true, nextn_layers: Some(1) };
+        let shape = ModelShape { weights_bytes: (17.2 * (1u64 << 30) as f64) as u64, host_offloadable_bytes: 0, attention_layers: 16, kv_heads: 4, head_dim: 256, label: "qwen35".into(), state_bytes_per_slot: Some(151 << 20), hybrid: true, nextn_layers: Some(1) };
         let s = spec(Some(2048), Some("bfloat16"));
         let k = dflash_draft_kv(s.spec.as_ref().unwrap(), &s, 2).unwrap();
         assert_eq!(k.per_token_bytes, 0);
