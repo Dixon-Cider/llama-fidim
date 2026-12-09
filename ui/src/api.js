@@ -836,6 +836,9 @@ async function mock(cmd, args) {
       return { text: "[gemma-4-worker]\nmodel = D:\\models\\...\\gemma-4-26B-A4B.gguf\ndevice = ROCm2\nload-on-startup = true\n" };
     case "router_status":
       return { alive: true, state: { pid: 24304, port: 1234 } };
+    case "router_restart":
+      await new Promise((r) => setTimeout(r, 2500));
+      return { state: { pid: 24999, port: 1234 }, ini_path: "", replaced: ["router"], env_conflicts: [], sections: ["gemma-4-worker"], started: ["worker-pool"] };
     case "router_models":
       return [{ id: "gemma-4-worker", status: "loaded" }, { id: "qwen-split", status: "unloaded" }];
     case "update_check":

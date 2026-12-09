@@ -100,6 +100,12 @@ enum RouterCmd {
         #[arg(long, default_value = "120")]
         ready_timeout: u64,
     },
+    /// Restart the router and every model it serves (SGLang: each running
+    /// member is relaunched, then the router).
+    Restart {
+        #[arg(long, default_value = "900")]
+        ready_timeout: u64,
+    },
     /// Stop the router (and its model instances).
     Stop,
     /// Models the running router knows, with load state.
@@ -2054,10 +2060,17 @@ fn cmd_router(cfg: &Config, json: bool, cmd: RouterCmd) -> anyhow::Result<()> {
             router::save_config(&rc)?;
             println!("saved: port {} models-max {} autoload {}", rc.port, rc.models_max, rc.autoload);
         }
-        RouterCmd::Launch { ready_timeout } => {
+        cmd @ (RouterCmd::Launch { .. } | RouterCmd::Restart { .. }) => {
+            // llama-server's router is one process: launching it again is a restart.
+            let (ready_timeout, restart) = match cmd {
+                RouterCmd::Restart { ready_timeout } => (ready_timeout, true),
+                RouterCmd::Launch { ready_timeout } => (ready_timeout, false),
+                _ => unreachable!(),
+            };
             let profiles = Profile::load_all(&cfg.profile_dir)?;
             if fidim_core::sglang::is_sglang_router(&rc, &profiles) {
-                let (state, started, replaced) = fidim_core::sglang::launch_router(cfg, &rc, &profiles, &HostPlatform, Duration::from_secs(ready_timeout))?;
+                let up = if restart { fidim_core::sglang::restart_router } else { fidim_core::sglang::launch_router };
+                let (state, started, replaced) = up(cfg, &rc, &profiles, &HostPlatform, Duration::from_secs(ready_timeout))?;
                 println!("router up on :{} (pid {}); members started: {:?}; replaced: {:?}", state.port, state.pid, started, replaced);
                 return Ok(());
             }

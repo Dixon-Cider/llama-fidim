@@ -1149,12 +1149,24 @@ async fn router_ini(state: tauri::State<'_, AppState>, rc: fidim_core::router::R
 
 #[tauri::command]
 async fn router_launch() -> Result<serde_json::Value, String> {
+    router_up(false).await
+}
+
+/// Restart the router and every model it serves. llama-server's router is
+/// one process, so launching it again already is a restart.
+#[tauri::command]
+async fn router_restart() -> Result<serde_json::Value, String> {
+    router_up(true).await
+}
+
+async fn router_up(restart: bool) -> Result<serde_json::Value, String> {
     blocking(move || {
         let cfg = cfg()?;
         let rc = fidim_core::router::load_config().map_err(|e| e.to_string())?;
         let profiles = Profile::load_all(&cfg.profile_dir).map_err(|e| e.to_string())?;
         if fidim_core::sglang::is_sglang_router(&rc, &profiles) {
-            let (state, started, replaced) = fidim_core::sglang::launch_router(&cfg, &rc, &profiles, &HostPlatform, Duration::from_secs(900))
+            let up = if restart { fidim_core::sglang::restart_router } else { fidim_core::sglang::launch_router };
+            let (state, started, replaced) = up(&cfg, &rc, &profiles, &HostPlatform, Duration::from_secs(900))
                 .map_err(|e| e.to_string())?;
             let sections: Vec<String> = rc
                 .members
@@ -2093,6 +2105,7 @@ pub fn run() {
             router_save,
             router_ini,
             router_launch,
+            router_restart,
             router_status,
             router_models,
             router_load,

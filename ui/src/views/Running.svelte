@@ -122,7 +122,7 @@
   let active = $state(false);   // a model worked within BUSY_TAIL_MS: fast polling, animated chip
   let timer = null;
   const BUSY_MS = 1000, IDLE_MS = 10000, BUSY_TAIL_MS = 30000;
-  function busy() { return Date.now() - lastBusy < BUSY_TAIL_MS; }
+  function busy() { return !!restarting || Date.now() - lastBusy < BUSY_TAIL_MS; }
   async function loop() {
     timer = null;
     if (document.hidden) return;   // visibilitychange restarts the loop
@@ -158,6 +158,35 @@
     stop(id);
   }
   const ROUTER = "router";
+
+  // One button for everything the saved router serves: start it when it is
+  // down, restart it (models first, then the router) when it is up. A
+  // restart with a request in flight takes a second click.
+  let routerMembers = $state([]);   // profile ids
+  api("router_get").then((rc) => (routerMembers = (rc.members ?? []).map((m) => m.profile_id))).catch(() => {});
+  const stackUp = $derived(data.runs.some((r) => r.run.alive && (r.run.state.profile_id === ROUTER || routerMembers.includes(r.run.state.profile_id))));
+  const working = $derived(data.runs.some((r) => r.samples.some((s) => s.slots.some((x) => x.is_processing))));
+  let restarting = $state("");      // the verb shown while it runs
+  let restartAsk = $state(null);    // timer while the second click is awaited
+  let restartNote = $state(null);   // { text, isError }
+  async function restartAll() {
+    if (stackUp && working && !restartAsk) {
+      restartAsk = setTimeout(() => (restartAsk = null), 4000);
+      return;
+    }
+    if (restartAsk) clearTimeout(restartAsk);
+    restartAsk = null;
+    restartNote = null;
+    restarting = stackUp ? "Restarting…" : "Starting…";
+    try {
+      const r = await api("router_restart");
+      restartNote = { text: `router up${r.started?.length ? ` · started ${r.started.join(", ")}` : ""}`, isError: false };
+      setTimeout(() => { if (restartNote && !restartNote.isError) restartNote = null; }, 8000);
+    } catch (e) { restartNote = { text: String(e), isError: true }; }
+    restarting = "";
+    lastBusy = Date.now();
+    await poll();
+  }
   const isLinux = /linux/i.test(navigator.platform);
   const isSg = (r) => r.state.engine === "sglang";
   // FIDIM's Rust router for SGLang: no GPU, no model of its own.
@@ -325,6 +354,11 @@
     </div>
   {/each}
   <div class="strip-tools">
+    {#if routerMembers.length}
+      <button class="btn" class:primary={!stackUp && !restarting} onclick={restartAll} disabled={!!restarting} title={stackUp ? "Stop and start every model the router serves, then the router; takes minutes" : "Start the router and its models; takes minutes"}>{restarting || (restartAsk ? "Restart anyway" : stackUp ? "Restart" : "Start")}</button>
+      {#if restartAsk}<span class="chip warn" transition:fade={{ duration: LAYOUT }} title="Restarting now fails the request that is running">request running</span>{/if}
+      {#if restartNote}<span class="chip {restartNote.isError ? 'block' : 'pass'}" title={restartNote.text} transition:fade={{ duration: LAYOUT }}>{restartNote.text.length > 90 ? restartNote.text.slice(0, 90) + "…" : restartNote.text}{#if restartNote.isError} · <button class="link" onclick={() => (restartNote = null)}>clear</button>{/if}</span>{/if}
+    {/if}
     <button class="btn" onclick={() => (paused = !paused)}>{paused ? "Resume" : "Pause"}</button>
     <span class="chip {paused ? 'plain' : active ? 'pass live' : 'pass'}" title={paused ? "Polling stopped; Resume to sample again" : "Sampled once a second while a model is working, every 10 s when idle"}>{paused ? "paused" : "live"}</span>
     {#if error}<span class="chip block shake">{error}</span>{/if}
@@ -578,7 +612,7 @@
     </footer>
   </section>
 {:else}
-  {#if loaded}<div class="card" in:fade={{ duration: LAYOUT }}><div class="empty">Nothing running — Profiles → Launch, or Router → Start</div></div>{/if}
+  {#if loaded}<div class="card" in:fade={{ duration: LAYOUT }}><div class="empty">{routerMembers.length ? "Nothing running — Start brings the router and its models up" : "Nothing running — Profiles → Launch, or Router → Start"}</div></div>{/if}
 {/each}
 
 {#if data.runs.some((x) => x.samples.length)}

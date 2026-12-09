@@ -1394,6 +1394,51 @@ pub fn launch_router(
     platform: &dyn Platform,
     ready_timeout: Duration,
 ) -> Result<(RunState, Vec<String>, Vec<String>)> {
+    bring_up_router(cfg, rc, profiles, platform, ready_timeout, false)
+}
+
+/// Restart everything the router serves: every running member is replaced
+/// by a fresh launch, missing load_on_startup members are started, then the
+/// router. A member's pre-flight runs before its old server is stopped, and
+/// the old router keeps answering (remotes included) until the members are up.
+pub fn restart_router(
+    cfg: &Config,
+    rc: &crate::router::RouterConfig,
+    profiles: &[Profile],
+    platform: &dyn Platform,
+    ready_timeout: Duration,
+) -> Result<(RunState, Vec<String>, Vec<String>)> {
+    bring_up_router(cfg, rc, profiles, platform, ready_timeout, true)
+}
+
+/// What to do with one router member when the router comes up.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum MemberStep {
+    Keep,
+    WaitReady,
+    Launch,
+}
+
+fn member_step(alive: bool, loading: bool, load_on_startup: bool, restart: bool) -> MemberStep {
+    match (alive, restart) {
+        (true, true) => MemberStep::Launch,
+        // Started elsewhere and still loading: the router's readiness
+        // needs it answering, and starting it again would replace it.
+        (true, false) if loading => MemberStep::WaitReady,
+        (true, false) => MemberStep::Keep,
+        (false, _) if load_on_startup => MemberStep::Launch,
+        (false, _) => MemberStep::Keep,
+    }
+}
+
+fn bring_up_router(
+    cfg: &Config,
+    rc: &crate::router::RouterConfig,
+    profiles: &[Profile],
+    platform: &dyn Platform,
+    ready_timeout: Duration,
+    restart: bool,
+) -> Result<(RunState, Vec<String>, Vec<String>)> {
     let members: Vec<&Profile> = rc
         .members
         .iter()
@@ -1410,16 +1455,18 @@ pub fn launch_router(
     let mut started = Vec::new();
     let runs = supervise::reattach(&cfg.runs_dir);
     for (m, member) in rc.members.iter().zip(&members) {
-        match runs.iter().find(|r| r.alive && r.state.profile_id == member.id) {
-            // Started elsewhere and still loading: the router's readiness
-            // needs it answering, and starting it again would replace it.
-            Some(r) if r.loading => supervise::wait_ready_in(&r.state, ready_timeout, Some(&cfg.runs_dir))?,
-            Some(_) => {}
-            None if m.load_on_startup => {
+        let run = runs.iter().find(|r| r.alive && r.state.profile_id == member.id);
+        match member_step(run.is_some(), run.is_some_and(|r| r.loading), m.load_on_startup, restart) {
+            MemberStep::Keep => {}
+            MemberStep::WaitReady => {
+                if let Some(r) = run {
+                    supervise::wait_ready_in(&r.state, ready_timeout, Some(&cfg.runs_dir))?;
+                }
+            }
+            MemberStep::Launch => {
                 launch(cfg, member, platform, false, ready_timeout)?;
                 started.push(member.id.clone());
             }
-            None => {}
         }
     }
     let plan = router_plan(cfg, rc, &members)?;
@@ -1427,6 +1474,19 @@ pub fn launch_router(
     for run in supervise::reattach(&cfg.runs_dir).into_iter().filter(|r| r.alive && r.state.port == rc.port) {
         supervise::stop(&run.state, &cfg.runs_dir)?;
         replaced.push(run.state.profile_id.clone());
+    }
+    // A router with no state file (started by hand, or its file was lost)
+    // still holds the port; the new one could not bind beside it.
+    if let Some(pid) = crate::launch::listening_pid(rc.port) {
+        if supervise::process_image(pid).is_some_and(|img| is_router_image(&img)) {
+            let stray: RunState = serde_json::from_value(serde_json::json!({
+                "profile_id": crate::router::ROUTER_ID, "pid": pid, "port": rc.port, "host": rc.host,
+                "alias": crate::router::ROUTER_ID, "started_unix": 0, "log_path": "", "command_line": "",
+                "visibility_env": "", "device_keys": [], "free_mib_before": [], "engine": "sglang",
+            }))?;
+            supervise::stop(&stray, &cfg.runs_dir)?;
+            replaced.push(format!("unrecorded router (pid {pid})"));
+        }
     }
     if !replaced.is_empty() {
         crate::launch::wait_port_free(&rc.host, rc.port, Duration::from_secs(20))?;
@@ -1441,6 +1501,13 @@ pub fn launch_router(
     let state = supervise::spawn(&plan, &profile, &cfg.runs_dir, keys, vec![], false, 0)?;
     supervise::wait_ready_in(&state, Duration::from_secs(30), Some(&cfg.runs_dir))?;
     Ok((state, started, replaced))
+}
+
+/// Whether a process image is one of the two SGLang routers FIDIM starts:
+/// `fidim router serve`, or the bundled python script.
+fn is_router_image(image: &str) -> bool {
+    let image = image.to_ascii_lowercase();
+    image == "fidim" || image == "fidim.exe" || image == "model_router.py"
 }
 
 pub fn is_sglang_router(rc: &crate::router::RouterConfig, profiles: &[Profile]) -> bool {
@@ -1651,5 +1718,30 @@ mod tests {
         assert_eq!(s.mamba_slots, Some(10));
         assert_eq!(s.spec.as_ref().unwrap().steps, 3);
         assert_eq!(s.aliases, vec!["ddg".to_string()]);
+    }
+
+    #[test]
+    fn only_a_fidim_router_is_taken_over() {
+        assert!(is_router_image("fidim"));
+        assert!(is_router_image("fidim.exe"));
+        assert!(is_router_image("model_router.py"));
+        assert!(!is_router_image("llama-fidim"));
+        assert!(!is_router_image("sglang.launch_server"));
+        assert!(!is_router_image("nginx"));
+    }
+
+    #[test]
+    fn restart_replaces_running_members_and_launch_keeps_them() {
+        // (alive, loading, load_on_startup, restart)
+        assert_eq!(member_step(true, false, true, false), MemberStep::Keep);
+        assert_eq!(member_step(true, true, true, false), MemberStep::WaitReady);
+        assert_eq!(member_step(false, false, true, false), MemberStep::Launch);
+        assert_eq!(member_step(false, false, false, false), MemberStep::Keep);
+        // Restart: whatever runs is replaced, a wedged load included.
+        assert_eq!(member_step(true, false, true, true), MemberStep::Launch);
+        assert_eq!(member_step(true, true, false, true), MemberStep::Launch);
+        assert_eq!(member_step(false, false, true, true), MemberStep::Launch);
+        // A member the user left stopped stays stopped.
+        assert_eq!(member_step(false, false, false, true), MemberStep::Keep);
     }
 }
