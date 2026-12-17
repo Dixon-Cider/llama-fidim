@@ -105,6 +105,20 @@ fn log_line(level: &str, msg: &str) {
     eprintln!("{} {level} {msg}", timestamp());
 }
 
+/// The log line for a backend health change, or None when the state is unchanged since the last
+/// line. The first probe of a backend that is down is logged too (it may never come up).
+fn health_transition(logged: &mut HashMap<String, bool>, name: &str, url: &str, ok: bool) -> Option<String> {
+    if logged.get(name) == Some(&ok) {
+        return None;
+    }
+    logged.insert(name.to_string(), ok);
+    Some(if ok {
+        format!("backend {name} healthy ({url})")
+    } else {
+        format!("backend {name} down ({url}); requests for it fail until it answers again")
+    })
+}
+
 // ------------------------------------------------------ Python helpers ----
 
 /// Python truthiness of a JSON value (None/False/0/""/[]/{} are false).
@@ -1826,12 +1840,19 @@ impl Router {
         const IDLE: Duration = Duration::from_secs(30);
         const ACTIVE_WINDOW: f64 = 60.0;
         let mut has_ready: HashMap<String, bool> = HashMap::new();
+        // Last state written to the log per backend: one line when a backend goes down or comes
+        // back, never one per poll or per /v1/models call (a standby member such as an unloaded
+        // q4u used to log ~1 warning/s from the app's Running-tab polling).
+        let mut logged: HashMap<String, bool> = HashMap::new();
         loop {
             let mut all_ok = true;
             for (name, url) in &self.opts.routes {
                 let ok = self.probe_backend(name, url, &mut has_ready).await;
                 if let Some(h) = self.healthy.get(name) {
                     h.store(ok, Ordering::Relaxed);
+                }
+                if let Some(line) = health_transition(&mut logged, name, url, ok) {
+                    log_line(if ok { "INFO" } else { "WARNING" }, &line);
                 }
                 all_ok &= ok;
             }
@@ -2163,7 +2184,11 @@ impl Router {
             };
             match entries {
                 None => {
-                    log_line("WARNING", &format!("backend {name} /v1/models failed"));
+                    // A down backend is already logged once by the health poller; only a backend
+                    // that probes healthy yet fails /v1/models is worth a line here.
+                    if self.is_healthy(name) {
+                        log_line("WARNING", &format!("backend {name} /v1/models failed while its health probe passes"));
+                    }
                     data.push(fallback());
                 }
                 Some(list) => {
@@ -2780,6 +2805,20 @@ pub fn run(opts: Opts) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn health_transition_logs_only_changes() {
+        let mut logged = HashMap::new();
+        let u = "http://127.0.0.1:30011";
+        assert!(health_transition(&mut logged, "q4u", u, false).unwrap().contains("down"));
+        for _ in 0..100 {
+            assert_eq!(health_transition(&mut logged, "q4u", u, false), None);
+        }
+        assert!(health_transition(&mut logged, "q4u", u, true).unwrap().contains("healthy"));
+        assert_eq!(health_transition(&mut logged, "q4u", u, true), None);
+        assert!(health_transition(&mut logged, "q4u", u, false).unwrap().contains("down"));
+        assert!(health_transition(&mut logged, "q4", "http://127.0.0.1:30010", true).unwrap().contains("healthy"));
+    }
+
     use super::*;
 
     /// Back-to-back turns of one conversation stay on its row, other
